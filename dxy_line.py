@@ -19,6 +19,7 @@ ASSETS = [
 # ===== 指標參數（可自行調整）=====
 BB_N, BB_K = 20, 2
 KD_N, KD_M1, KD_M2 = 9, 3, 3
+KD_MODE = "tradingview"   # "tradingview"=SMA平滑(與鉅亨網圖相同)；"taiwan"=台灣傳統遞迴KD(1/3加權)
 WR_N = 9
 MACD_FAST, MACD_SLOW, MACD_SIG = 1, 9, 9   # 快線 1 = 收盤價本身
 BARS = 120          # 圖上顯示最近幾根日K
@@ -52,8 +53,12 @@ def add_indicators(df):
     sd = c.rolling(BB_N).std(ddof=0)
     df["UP"], df["DN"] = df["MA"] + BB_K * sd, df["MA"] - BB_K * sd
     rsv = (c - l.rolling(KD_N).min()) / (h.rolling(KD_N).max() - l.rolling(KD_N).min()) * 100
-    df["K"] = rsv.ewm(alpha=1 / KD_M1, adjust=False).mean()
-    df["D"] = df["K"].ewm(alpha=1 / KD_M2, adjust=False).mean()
+    if KD_MODE == "tradingview":
+        df["K"] = rsv.rolling(KD_M1).mean()
+        df["D"] = df["K"].rolling(KD_M2).mean()
+    else:
+        df["K"] = rsv.ewm(alpha=1 / KD_M1, adjust=False).mean()
+        df["D"] = df["K"].ewm(alpha=1 / KD_M2, adjust=False).mean()
     hh, ll = h.rolling(WR_N).max(), l.rolling(WR_N).min()
     df["WR"] = (hh - c) / (hh - ll) * -100
     dif = c.ewm(span=MACD_FAST, adjust=False).mean() - c.ewm(span=MACD_SLOW, adjust=False).mean()
@@ -70,14 +75,14 @@ def draw(df, name, dec):
                            gridspec_kw={"height_ratios": [3, 1.3, 1.3, 1.5]})
     # ---- 主圖：K線（紅漲綠跌）+ 布林通道 ----
     o, hi, lo, cl = d["Open"], d["High"], d["Low"], d["Close"]
-    col = ["red" if c >= op else "green" for c, op in zip(cl, o)]
+    col = ["#d0503e" if c >= op else "#5fa383" for c, op in zip(cl, o)]
     span = float(hi.max() - lo.min())
     ax[0].vlines(x, lo, hi, colors=col, lw=0.8)
     ax[0].bar(x, (cl - o).abs().clip(lower=span * 0.002),
               bottom=np.minimum(o, cl), color=col, width=0.6)
     ax[0].plot(x, d["MA"], color="orange", lw=1.2)
-    ax[0].plot(x, d["UP"], color="royalblue", lw=0.9, ls="--")
-    ax[0].plot(x, d["DN"], color="royalblue", lw=0.9, ls="--")
+    ax[0].plot(x, d["UP"], color="#3d8fe0", lw=1.0)
+    ax[0].plot(x, d["DN"], color="#3d8fe0", lw=1.0)
     ax[0].fill_between(x, d["UP"], d["DN"], alpha=0.06, color="royalblue")
     ax[0].set_title(f"{name}  {d.index[-1].date()}  Close {cl.iloc[-1]:.{dec}f}   "
                     f"BB({BB_N},{BB_K})", loc="left")
@@ -98,7 +103,7 @@ def draw(df, name, dec):
                        annotation_clip=False)
     ax[0].axhline(cl.iloc[-1], color="black", lw=0.5, ls=":")
     ax[0].set_xlim(-1, len(d) + 17)
-    ax[1].plot(x, d["K"], color="blue", label="K"); ax[1].plot(x, d["D"], color="red", label="D")
+    ax[1].plot(x, d["K"], color="blue", label="K"); ax[1].plot(x, d["D"], color="#ef8a3a", label="D")
     ax[1].axhline(80, ls="--", c="gray", lw=.6); ax[1].axhline(20, ls="--", c="gray", lw=.6)
     ax[1].set_title(f"KD({KD_N},{KD_M1},{KD_M2})  K={d['K'].iloc[-1]:.1f} D={d['D'].iloc[-1]:.1f}",
                     loc="left", fontsize=9)
@@ -106,7 +111,14 @@ def draw(df, name, dec):
     ax[2].plot(x, d["WR"], color="purple")
     ax[2].axhline(-20, ls="--", c="gray", lw=.6); ax[2].axhline(-80, ls="--", c="gray", lw=.6)
     ax[2].set_title(f"Williams %R({WR_N})  {d['WR'].iloc[-1]:.1f}", loc="left", fontsize=9)
-    colors = ["red" if v >= 0 else "green" for v in d["HIST"]]
+    hv, prev = d["HIST"].values, d["HIST"].shift(1).values
+    colors = []
+    for v, pv in zip(hv, prev):
+        rising = (pv is None) or np.isnan(pv) or v >= pv
+        if v >= 0:
+            colors.append("#26a69a" if rising else "#b2dfdb")
+        else:
+            colors.append("#ffcdd2" if rising else "#ff5252")
     ax[3].bar(x, d["HIST"], color=colors, width=0.8)
     ax[3].plot(x, d["DIF"], color="blue", lw=1, label="DIF")
     ax[3].plot(x, d["DEA"], color="orange", lw=1, label="DEA")
