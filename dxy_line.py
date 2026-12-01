@@ -5,16 +5,25 @@
 """
 import os, sys, glob, time, datetime as dt
 from zoneinfo import ZoneInfo
-import numpy as np, pandas as pd, requests, yfinance as yf
+import numpy as np, pandas as pd, requests
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 # ===== 標的 =====（代號, Yahoo 代碼, 小數位數）
-ASSETS = [
-    ("DXY", "DX-Y.NYB", 2),
-    ("USDTWD", "TWD=X", 3),
+ASSETS = [  # (名稱, 鉅亨網代碼, Yahoo備援代碼, 小數位數)
+    ("DXY", "GI:DXY:INDEX", "DX-Y.NYB", 2),
+    ("USDTWD", "FX:USDTWD:FOREX", "TWD=X", 3),
 ]
+CNYES_URL = "https://ws.api.cnyes.com/ws/api/v1/charting/history"
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36",
+    "Referer": "https://invest.cnyes.com/",
+    "Origin": "https://invest.cnyes.com",
+    "Accept": "application/json, text/plain, */*",
+}
+FETCH_DAYS = 600    # 抓取幾天的日K（足夠算指標）
+CHUNK_DAYS = 180    # 每次請求涵蓋天數（網站圖表也是分段請求）
 
 # ===== 指標參數（可自行調整）=====
 BB_N, BB_K = 20, 2
@@ -33,9 +42,56 @@ def out_file(name):
     return f"{OUT_DIR}/{name}_{TODAY}.jpg"
 
 
-def get_data(ticker):
+def _extract(js):
+    """在回應 JSON 裡找出含 t/o/h/l/c 的資料區塊（容忍外層包裝不同）。"""
+    stack = [js]
+    while stack:
+        x = stack.pop()
+        if isinstance(x, dict):
+            if all(k in x for k in ("t", "o", "h", "l", "c")) and isinstance(x["t"], list):
+                return x
+            stack.extend(x.values())
+        elif isinstance(x, list):
+            stack.extend(x[:3])
+    return None
+
+
+def _cnyes_request(symbol, newer, older):
+    # 注意：鉅亨網圖表的請求 from 是「較新」的時間、to 是「較舊」的時間
+    r = requests.get(CNYES_URL, headers=HEADERS, timeout=30,
+                     params={"resolution": "D", "symbol": symbol, "from": newer, "to": older, "quote": 1})
+    r.raise_for_status()
+    return r
+
+
+def fetch_cnyes(symbol):
+    end = (int(time.time()) // 86400 + 1) * 86400   # 明天 00:00 UTC，確保涵蓋今天
+    stop = end - FETCH_DAYS * 86400
+    rows, cur, sample = {}, end, ""
+    while cur > stop:
+        nxt = max(cur - CHUNK_DAYS * 86400, stop)
+        resp = _cnyes_request(symbol, cur, nxt)
+        sample = resp.text[:300]
+        d = _extract(resp.json())
+        if d:
+            for i, t in enumerate(d["t"]):
+                rows[int(t)] = (d["o"][i], d["h"][i], d["l"][i], d["c"][i])
+        cur = nxt
+    if len(rows) < 60:
+        raise RuntimeError(f"cnyes returned too few bars for {symbol}: {len(rows)}; sample={sample}")
+    keys = sorted(rows)
+    idx = (pd.to_datetime(keys, unit="s", utc=True)
+             .tz_convert("Asia/Taipei").tz_localize(None).normalize())
+    df = pd.DataFrame([rows[k] for k in keys], columns=["Open", "High", "Low", "Close"], index=idx)
+    df = df[~df.index.duplicated(keep="last")].astype(float)
+    df = df[df.index <= pd.Timestamp(TODAY)]   # 排除尚未發生的日期
+    return df.dropna()
+
+
+def fetch_yahoo(ticker):
+    import yfinance as yf
     df = None
-    for _ in range(3):  # Yahoo 偶爾失敗，重試
+    for _ in range(3):
         df = yf.download(ticker, period="2y", interval="1d", auto_adjust=False, progress=False)
         if df is not None and len(df) > 0:
             break
@@ -45,6 +101,28 @@ def get_data(ticker):
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = df.columns.get_level_values(0)
     return df.dropna(subset=["Open", "High", "Low", "Close"])
+
+
+def get_data(cnyes_symbol, yahoo_ticker):
+    try:
+        df = fetch_cnyes(cnyes_symbol)
+        df.attrs["source"] = "cnyes"
+    except Exception as e:
+        print("!! cnyes failed:", repr(e), "-> fallback to Yahoo (values will differ from cnyes)")
+        df = fetch_yahoo(yahoo_ticker)
+        df.attrs["source"] = "Yahoo-backup"
+    return df
+
+
+def probe():
+    """診斷用：印出鉅亨網 API 的回應格式。"""
+    end = (int(time.time()) // 86400 + 1) * 86400
+    for name, sym, _, _ in ASSETS:
+        r = _cnyes_request(sym, end, end - 30 * 86400)
+        print(f"== {name} {sym} status={r.status_code} type={r.headers.get('content-type')}")
+        print(r.text[:600])
+        d = _extract(r.json())
+        print("parsed bars:", None if d is None else len(d["t"]))
 
 
 def add_indicators(df):
@@ -70,6 +148,7 @@ def add_indicators(df):
 
 def draw(df, name, dec):
     d = df.tail(BARS)
+    src = df.attrs.get("source", "?")
     x = np.arange(len(d))
     fig, ax = plt.subplots(4, 1, figsize=(10, 13), sharex=True,
                            gridspec_kw={"height_ratios": [3, 1.3, 1.3, 1.5]})
@@ -85,7 +164,7 @@ def draw(df, name, dec):
     ax[0].plot(x, d["DN"], color="#3d8fe0", lw=1.0)
     ax[0].fill_between(x, d["UP"], d["DN"], alpha=0.06, color="royalblue")
     ax[0].set_title(f"{name}  {d.index[-1].date()}  Close {cl.iloc[-1]:.{dec}f}   "
-                    f"BB({BB_N},{BB_K})", loc="left")
+                    f"BB({BB_N},{BB_K})  [{src}]", loc="left")
     # 最新一根的數值標示（右側，避免互相重疊）
     last = len(d) - 1
     items = [("Close", cl.iloc[-1], "black"),
@@ -150,7 +229,7 @@ def send_line():
     repo = os.environ["GITHUB_REPOSITORY"]
     branch = os.environ.get("GITHUB_REF_NAME", "main")
     msgs = [{"type": "text", "text": f"📊 美元指數 / 美元台幣 技術圖 {TODAY}"}]
-    for name, _, _ in ASSETS:
+    for name, *_ in ASSETS:
         url = f"https://raw.githubusercontent.com/{repo}/{branch}/{out_file(name)}"
         msgs.append({"type": "image", "originalContentUrl": url, "previewImageUrl": url})
     r = requests.post(
@@ -163,11 +242,23 @@ def send_line():
     r.raise_for_status()
 
 
+def summary(name, d):
+    r = d.iloc[-1]
+    print(f"[{name}] {d.index[-1].date()} src={d.attrs.get('source')} "
+          f"O={r.Open:.4f} H={r.High:.4f} L={r.Low:.4f} C={r.Close:.4f} | "
+          f"BB mid/up/low={r.MA:.4f}/{r.UP:.4f}/{r.DN:.4f} | K/D={r.K:.2f}/{r.D:.2f} | "
+          f"%R={r.WR:.2f} | MACD hist/DIF/DEA={r.HIST:.4f}/{r.DIF:.4f}/{r.DEA:.4f}")
+
+
 if __name__ == "__main__":
     mode = sys.argv[1] if len(sys.argv) > 1 else "chart"
     if mode == "chart":
-        for name, ticker, dec in ASSETS:
-            draw(add_indicators(get_data(ticker)), name, dec)
+        for name, cnyes_sym, yahoo_sym, dec in ASSETS:
+            d = add_indicators(get_data(cnyes_sym, yahoo_sym))
+            summary(name, d)
+            draw(d, name, dec)
         cleanup()
     elif mode == "send":
         send_line()
+    elif mode == "probe":
+        probe()
