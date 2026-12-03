@@ -243,11 +243,13 @@ def send_line():
 
 
 def summary(name, d):
-    r = d.iloc[-1]
-    print(f"[{name}] {d.index[-1].date()} src={d.attrs.get('source')} "
-          f"O={r.Open:.4f} H={r.High:.4f} L={r.Low:.4f} C={r.Close:.4f} | "
-          f"BB mid/up/low={r.MA:.4f}/{r.UP:.4f}/{r.DN:.4f} | K/D={r.K:.2f}/{r.D:.2f} | "
-          f"%R={r.WR:.2f} | MACD hist/DIF/DEA={r.HIST:.4f}/{r.DIF:.4f}/{r.DEA:.4f}")
+    """印出最近 3 根日K的數值，方便和鉅亨網圖表對照（最後一根可能是盤中未收盤）。"""
+    for i in range(-3, 0):
+        r = d.iloc[i]
+        print(f"[{name}] {d.index[i].date()} src={d.attrs.get('source')} "
+              f"O={r.Open:.4f} H={r.High:.4f} L={r.Low:.4f} C={r.Close:.4f} | "
+              f"BB mid/up/low={r.MA:.4f}/{r.UP:.4f}/{r.DN:.4f} | K/D={r.K:.2f}/{r.D:.2f} | "
+              f"%R={r.WR:.2f} | MACD hist/DIF/DEA={r.HIST:.4f}/{r.DIF:.4f}/{r.DEA:.4f}")
 
 
 if __name__ == "__main__":
